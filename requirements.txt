@@ -1,0 +1,10 @@
+
+streamlit
+pymupdf
+sentence-transformers
+faiss-cpu
+groq
+pandas
+plotly
+python-dotenv
+numpy
