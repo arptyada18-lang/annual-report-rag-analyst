@@ -1,17 +1,52 @@
 
+import os
+import hashlib
 import streamlit as st
-import fitz
-import pandas as pd
-import plotly.express as px
+
+from backend.pdf_processor import extract_pdf
+from backend.text_chunker import chunk_pages
+from backend.rag_engine import RAGEngine
+from backend.llm_engine import LLMEngine
+
 
 # ---------------- PAGE CONFIG ----------------
 
 st.set_page_config(
     page_title="Annual Report RAG Analyst",
     page_icon="📊",
-    layout="wide",
-    initial_sidebar_state="expanded"
+    layout="wide"
 )
+
+
+# ---------------- API CONFIGURATION ----------------
+
+def configure_api():
+
+    api_key = os.getenv("GROQ_API_KEY")
+
+    if not api_key:
+        try:
+            api_key = st.secrets["GROQ_API_KEY"]
+        except Exception:
+            api_key = None
+
+    if api_key:
+        os.environ["GROQ_API_KEY"] = api_key
+
+    return bool(api_key)
+
+
+# ---------------- SESSION STATE ----------------
+
+if "rag_engine" not in st.session_state:
+    st.session_state.rag_engine = None
+
+if "indexed_hash" not in st.session_state:
+    st.session_state.indexed_hash = None
+
+if "pdf_metadata" not in st.session_state:
+    st.session_state.pdf_metadata = None
+
 
 # ---------------- CUSTOM CSS ----------------
 
@@ -27,44 +62,33 @@ st.markdown("""
 .block-container {
     padding-top: 2rem;
 }
-.metric-card {
-    background: #172033;
-    padding: 20px;
-    border-radius: 12px;
-    border: 1px solid #263449;
-}
 .main-title {
-    font-size: 30px;
+    font-size: 32px;
     font-weight: 800;
     color: #60a5fa;
-}
-.subtitle {
-    color: #94a3b8;
 }
 </style>
 """, unsafe_allow_html=True)
 
+
 # ---------------- SIDEBAR ----------------
 
 with st.sidebar:
+
     st.markdown("## 📊 Annual Report AI")
     st.caption("Financial Intelligence Platform")
 
     st.divider()
 
-    st.markdown("### 📄 Upload Annual Report")
-
     uploaded_file = st.file_uploader(
-        "Upload company PDF",
+        "Upload Company Annual Report",
         type=["pdf"]
     )
 
     st.divider()
 
-    st.markdown("### Navigation")
-
     page = st.radio(
-        "Select Module",
+        "Navigation",
         [
             "Dashboard",
             "PDF Analyzer",
@@ -76,7 +100,8 @@ with st.sidebar:
     )
 
     st.divider()
-    st.caption("Version 1.0 | AI Financial Analyst")
+
+    st.caption("Powered by RAG + Groq AI")
 
 
 # ---------------- HEADER ----------------
@@ -86,37 +111,98 @@ st.markdown(
     unsafe_allow_html=True
 )
 
-st.markdown(
-    '<div class="subtitle">AI-powered financial intelligence and annual report analysis</div>',
-    unsafe_allow_html=True
+st.caption(
+    "AI-powered financial intelligence and document analysis."
 )
 
 st.divider()
 
-# ---------------- PDF PROCESSING ----------------
+
+# ---------------- PDF INDEXING ----------------
+
+current_hash = None
 
 if uploaded_file is not None:
 
-    pdf_bytes = uploaded_file.read()
-    pdf_document = fitz.open(stream=pdf_bytes, filetype="pdf")
+    pdf_bytes = uploaded_file.getvalue()
 
-    total_pages = len(pdf_document)
+    current_hash = hashlib.sha256(
+        pdf_bytes
+    ).hexdigest()
 
-    full_text = ""
+    if st.session_state.indexed_hash != current_hash:
 
-    for page_number, pdf_page in enumerate(pdf_document):
-        full_text += (
-            f"\\n[Page {page_number + 1}]\\n"
-            + pdf_page.get_text()
+        st.info(
+            "New report detected. Index the PDF to begin analysis."
         )
 
-    st.session_state["pdf_text"] = full_text
-    st.session_state["pdf_name"] = uploaded_file.name
-    st.session_state["pdf_pages"] = total_pages
+        if st.button(
+            "🚀 Process and Index Annual Report",
+            type="primary"
+        ):
 
-    st.success(
-        f"PDF uploaded successfully! {total_pages} pages detected."
-    )
+            try:
+
+                with st.spinner(
+                    "Extracting PDF and creating AI embeddings..."
+                ):
+
+                    extracted = extract_pdf(pdf_bytes)
+
+                    pages = extracted["pages"]
+
+                    chunks = chunk_pages(
+                        pages,
+                        chunk_size=1200,
+                        overlap=200
+                    )
+
+                    if not chunks:
+                        st.error(
+                            "No readable text found in this PDF. "
+                            "Scanned PDFs require OCR."
+                        )
+                        st.stop()
+
+                    rag = RAGEngine()
+
+                    result = rag.index_chunks(chunks)
+
+                    st.session_state.rag_engine = rag
+
+                    st.session_state.indexed_hash = current_hash
+
+                    st.session_state.pdf_metadata = {
+                        **extracted["metadata"],
+                        "filename": uploaded_file.name,
+                        "total_chunks": result["indexed_chunks"]
+                    }
+
+                st.success(
+                    "Annual report indexed successfully!"
+                )
+
+                st.rerun()
+
+            except Exception as error:
+
+                st.error(
+                    f"PDF processing failed: {error}"
+                )
+
+    else:
+
+        st.success("Annual report is indexed and ready.")
+
+
+# ---------------- INDEX STATUS ----------------
+
+is_ready = (
+    st.session_state.rag_engine is not None
+    and current_hash is not None
+    and st.session_state.indexed_hash == current_hash
+)
+
 
 # ---------------- DASHBOARD ----------------
 
@@ -124,59 +210,55 @@ if page == "Dashboard":
 
     st.subheader("📈 Financial Overview")
 
+    metadata = st.session_state.pdf_metadata or {}
+
     col1, col2, col3 = st.columns(3)
 
-    with col1:
-        st.metric(
-            "Report Status",
-            "Uploaded" if uploaded_file else "Pending"
-        )
+    col1.metric(
+        "Report Status",
+        "Ready" if is_ready else "Pending"
+    )
 
-    with col2:
-        st.metric(
-            "Total Pages",
-            st.session_state.get("pdf_pages", 0)
-        )
+    col2.metric(
+        "Total Pages",
+        metadata.get("total_pages", 0)
+    )
 
-    with col3:
-        st.metric(
-            "AI Analysis",
-            "Coming Soon"
-        )
+    col3.metric(
+        "Indexed Chunks",
+        metadata.get("total_chunks", 0)
+    )
 
     st.divider()
 
-    st.subheader("🚀 Available Intelligence Modules")
+    st.subheader("🚀 Intelligence Modules")
 
     col1, col2 = st.columns(2)
 
     with col1:
+
         st.info(
             "📊 Financial Ratios\n\n"
-            "Analyze liquidity, profitability and leverage."
+            "Liquidity, profitability and leverage analysis."
         )
 
         st.info(
             "⚠️ Debt Risk Analysis\n\n"
-            "Understand borrowings and financial obligations."
+            "Borrowings, obligations and financial risks."
         )
 
     with col2:
+
         st.info(
             "📑 Management Commentary\n\n"
-            "Explore management discussion and analysis."
+            "Management discussion and business outlook."
         )
 
         st.info(
             "🤖 AI Assistant\n\n"
-            "Ask questions about your annual report."
+            "Ask questions directly from your annual report."
         )
 
-    st.divider()
-
-    st.caption(
-        "Upload an annual report PDF to begin your analysis."
-    )
 
 # ---------------- PDF ANALYZER ----------------
 
@@ -184,59 +266,177 @@ elif page == "PDF Analyzer":
 
     st.subheader("📄 PDF Document Analyzer")
 
-    if "pdf_text" in st.session_state:
+    if is_ready:
+
+        metadata = st.session_state.pdf_metadata
 
         st.write(
-            "Document: " + st.session_state["pdf_name"]
+            "**Document:**",
+            metadata["filename"]
         )
 
         st.write(
-            "Pages: " + str(st.session_state["pdf_pages"])
+            "**Pages:**",
+            metadata["total_pages"]
         )
 
-        with st.expander("Preview extracted text"):
-            st.text(st.session_state["pdf_text"][:10000])
+        st.write(
+            "**Extracted pages:**",
+            metadata["extracted_pages"]
+        )
+
+        st.write(
+            "**Indexed chunks:**",
+            metadata["total_chunks"]
+        )
 
     else:
-        st.warning("Please upload an annual report PDF first.")
 
-# ---------------- OTHER MODULES ----------------
+        st.warning(
+            "Upload and index an annual report first."
+        )
 
-elif page == "Financial Ratios":
 
-    st.subheader("📊 Financial Ratios")
-    st.info("Financial ratio calculation engine will be added in Phase 2.")
-
-elif page == "Debt Risk Analysis":
-
-    st.subheader("⚠️ Debt Risk Analysis")
-    st.info("Debt analysis engine will be added in Phase 2.")
-
-elif page == "Management Commentary":
-
-    st.subheader("📑 Management Commentary")
-    st.info("Management commentary extraction will be added in Phase 2.")
+# ---------------- AI ASSISTANT ----------------
 
 elif page == "AI Assistant":
 
-    st.subheader("🤖 Ask Your Annual Report")
+    st.subheader("🤖 Annual Report AI Assistant")
 
-    question = st.text_input(
-        "Ask a question about your company"
+    st.caption(
+        "Ask questions about financial statements, "
+        "debt, risks and management commentary."
     )
 
-    if st.button("Ask AI"):
-        if question.strip():
-            st.info(
-                "RAG question-answering engine is under development."
+    if not is_ready:
+
+        st.warning(
+            "Please upload and index a PDF first."
+        )
+
+    else:
+
+        question = st.text_area(
+            "Enter your question",
+            placeholder=(
+                "Example: What are the major debt risks "
+                "mentioned in this annual report?"
             )
-        else:
-            st.warning("Please enter a question.")
+        )
+
+        if st.button(
+            "🔍 Analyze Report",
+            type="primary"
+        ):
+
+            if not question.strip():
+
+                st.warning("Please enter a question.")
+
+            elif not configure_api():
+
+                st.error(
+                    "GROQ_API_KEY is missing. "
+                    "Configure it in your environment or "
+                    "Streamlit secrets."
+                )
+
+            else:
+
+                try:
+
+                    with st.spinner(
+                        "Searching report and generating analysis..."
+                    ):
+
+                        rag = st.session_state.rag_engine
+
+                        retrieval = rag.build_context(
+                            question,
+                            top_k=6
+                        )
+
+                        context = retrieval["context"]
+
+                        if not context:
+
+                            st.warning(
+                                "No relevant information found "
+                                "in the uploaded report."
+                            )
+
+                        else:
+
+                            llm = LLMEngine()
+
+                            answer = llm.generate_answer(
+                                question,
+                                context
+                            )
+
+                            st.markdown("## 📋 AI Analysis")
+
+                            st.markdown(answer)
+
+                            st.divider()
+
+                            st.subheader(
+                                "📚 Retrieved Sources"
+                            )
+
+                            for source in retrieval["sources"]:
+
+                                with st.expander(
+                                    f"Page {source['page_number']} "
+                                    f"| Relevance: "
+                                    f"{source['similarity_score']:.3f}"
+                                ):
+
+                                    st.write(source["text"])
+
+                except Exception as error:
+
+                    st.error(
+                        f"Analysis failed: {error}"
+                    )
+
+
+# ---------------- FINANCIAL MODULES ----------------
+
+elif page == "Financial Ratios":
+
+    st.subheader("📊 Financial Ratio Analyzer")
+
+    st.info(
+        "Financial statement extraction and ratio "
+        "calculation engine will be implemented next."
+    )
+
+
+elif page == "Debt Risk Analysis":
+
+    st.subheader("⚠️ Debt Risk Analyzer")
+
+    st.info(
+        "Debt risk scoring and borrowing analysis "
+        "will be implemented next."
+    )
+
+
+elif page == "Management Commentary":
+
+    st.subheader("📑 Management Commentary Analyzer")
+
+    st.info(
+        "Management discussion extraction and sentiment "
+        "analysis will be implemented next."
+    )
+
 
 # ---------------- FOOTER ----------------
 
 st.divider()
 
 st.caption(
-    "Annual Report RAG Analyst | Built with Python and Streamlit"
+    "Annual Report RAG Analyst | Python | Streamlit | FAISS | Groq"
 )
